@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { createRoot } from 'react-dom/client';
 import { GoogleGenAI, Modality } from '@google/genai';
-import { Play, Pause, Download, Settings, RefreshCw, Video, Image as ImageIcon, Music, CheckCircle2, Loader2, AlertCircle } from 'lucide-react';
+import { Play, Pause, Download, Settings, RefreshCw, Video, Image as ImageIcon, Music, CheckCircle2, Loader2, AlertCircle, Smartphone, Monitor, Captions } from 'lucide-react';
 
 // --- Types ---
 
 type VisualType = 'video' | 'image';
 type SourceType = 'pexels' | 'ai_generated';
+type AspectRatio = 'landscape' | 'portrait';
 
 interface ScriptData {
   title: string;
@@ -43,12 +44,11 @@ interface VideoState {
   assets: Asset[] | null;
   audioUrl: string | null;
   timings: Timing[] | null;
+  aspectRatio: AspectRatio; // Store this in state so player knows how to render
 }
 
 // --- Utilities ---
 
-// Helper to write WAV header for raw PCM data
-// Gemini TTS returns 24kHz, 1-channel, 16-bit PCM by default
 const writeWavHeader = (samples: Uint8Array, sampleRate: number, numChannels: number, bitDepth: number) => {
   const buffer = new ArrayBuffer(44 + samples.length);
   const view = new DataView(buffer);
@@ -85,11 +85,16 @@ const App = () => {
   // State
   const [apiKey] = useState(process.env.API_KEY || '');
   const [pexelsKey, setPexelsKey] = useState(localStorage.getItem('PEXELS_KEY') || '');
-  const [prompt, setPrompt] = useState('The history of coffee in 1 minute');
+  
+  // Generation Inputs
+  const [prompt, setPrompt] = useState('The history of coffee');
+  const [duration, setDuration] = useState(1); // Minutes
+  const [aspectRatio, setAspectRatio] = useState<AspectRatio>('landscape');
+
   const [status, setStatus] = useState<'IDLE' | 'SCRIPTING' | 'PLANNING' | 'SOURCING' | 'NARRATING' | 'READY' | 'ERROR'>('IDLE');
   const [progressLog, setProgressLog] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
-  const [videoState, setVideoState] = useState<VideoState>({ script: null, shotlist: null, assets: null, audioUrl: null, timings: null });
+  const [videoState, setVideoState] = useState<VideoState>({ script: null, shotlist: null, assets: null, audioUrl: null, timings: null, aspectRatio: 'landscape' });
   const [showSettings, setShowSettings] = useState(false);
 
   // Refs for logic
@@ -109,17 +114,23 @@ const App = () => {
     setStatus('SCRIPTING');
     setProgressLog(['Starting generation pipeline...']);
     setErrorMsg('');
-    setVideoState({ script: null, shotlist: null, assets: null, audioUrl: null, timings: null });
+    setVideoState({ script: null, shotlist: null, assets: null, audioUrl: null, timings: null, aspectRatio });
 
     abortControllerRef.current = new AbortController();
     const ai = new GoogleGenAI({ apiKey });
 
     try {
       // 1. Script Generation
-      log('Writing script with Gemini 2.5 Flash...');
+      log(`Writing script (~${duration} min)...`);
+      
+      // Calculate target word count (approx 150 wpm)
+      const targetWordCount = duration * 150;
+      
       const scriptPrompt = `
         You are a YouTube video scriptwriter. 
         Topic: "${prompt}"
+        Target Duration: ${duration} minutes.
+        Target Word Count: Approximately ${targetWordCount} words.
         
         Rules:
         - Conversational, natural, friendly tone.
@@ -127,6 +138,7 @@ const App = () => {
         - No lists, headings, or slide formatting.
         - Include a short hook and a natural CTA.
         - Split script into clear, short/medium sentences.
+        - CRITICAL: Ensure the script is long enough to meet the ${duration} minute target.
         
         Output JSON: { "title": string, "script": string, "sentences": string[] }
       `;
@@ -134,7 +146,11 @@ const App = () => {
       const scriptResp = await ai.models.generateContent({
         model: 'gemini-2.5-flash',
         contents: scriptPrompt,
-        config: { responseMimeType: 'application/json' }
+        config: { 
+            responseMimeType: 'application/json',
+            // Increase output tokens for longer scripts
+            maxOutputTokens: 8192 
+        }
       });
       
       const scriptData: ScriptData = JSON.parse(scriptResp.text || '{}');
@@ -147,15 +163,19 @@ const App = () => {
       setStatus('PLANNING');
       log('Planning shots and visuals...');
       
+      // We chunk the shot planning if it's too long, but for now let's try single pass with high context
       const shotListPrompt = `
-        Create a visual shotlist for these sentences:
+        Create a visual shotlist for these sentences. 
+        Context: Video Aspect Ratio is ${aspectRatio}.
+
+        Sentences:
         ${JSON.stringify(scriptData.sentences)}
 
         For each sentence, return a JSON object in a list:
         {
           "sentence": "Original sentence",
           "shot_type": "wide/closeup/cinematic/drone",
-          "action": "Visual description",
+          "action": "Visual description suitable for stock footage search",
           "keywords": ["pexels_search_term_1", "term_2"],
           "prefer_video": true
         }
@@ -164,7 +184,7 @@ const App = () => {
       const shotResp = await ai.models.generateContent({
         model: 'gemini-2.5-flash',
         contents: shotListPrompt,
-        config: { responseMimeType: 'application/json' }
+        config: { responseMimeType: 'application/json', maxOutputTokens: 8192 }
       });
 
       const shotlist: ShotPlan[] = JSON.parse(shotResp.text || '[]');
@@ -173,25 +193,31 @@ const App = () => {
 
       // 3. Asset Sourcing
       setStatus('SOURCING');
-      log('Sourcing assets (Pexels & Gemini AI)...');
+      log(`Sourcing assets (${aspectRatio})...`);
       const assets: Asset[] = [];
 
       for (let i = 0; i < shotlist.length; i++) {
         const shot = shotlist[i];
         let assetFound = false;
         let asset: Asset | null = null;
+        
+        const orientationParam = aspectRatio === 'landscape' ? 'landscape' : 'portrait';
 
         // Try Pexels Video
         if (pexelsKey && shot.prefer_video) {
            try {
              const query = shot.keywords[0] || 'abstract';
-             log(`[Pexels] Searching video for: ${query}`);
-             const vidRes = await fetch(`https://api.pexels.com/videos/search?query=${encodeURIComponent(query)}&per_page=1&orientation=landscape&size=medium`, {
+             // log(`[Pexels] Searching video for: ${query}`);
+             const vidRes = await fetch(`https://api.pexels.com/videos/search?query=${encodeURIComponent(query)}&per_page=1&orientation=${orientationParam}&size=medium`, {
                headers: { Authorization: pexelsKey }
              });
              const vidData = await vidRes.json();
              if (vidData.videos && vidData.videos.length > 0) {
-               const videoFile = vidData.videos[0].video_files.find((f: any) => f.height >= 720) || vidData.videos[0].video_files[0];
+               // Find best quality fit
+               const videoFile = vidData.videos[0].video_files.find((f: any) => 
+                 aspectRatio === 'landscape' ? (f.width >= 1280) : (f.height >= 960)
+               ) || vidData.videos[0].video_files[0];
+
                if (videoFile && videoFile.link) {
                    asset = {
                      sentence_index: i,
@@ -212,8 +238,8 @@ const App = () => {
         if (!assetFound && pexelsKey) {
             try {
               const query = shot.keywords[0] || 'background';
-              log(`[Pexels] Searching image for: ${query}`);
-              const imgRes = await fetch(`https://api.pexels.com/v1/search?query=${encodeURIComponent(query)}&per_page=1&orientation=landscape`, {
+              // log(`[Pexels] Searching image for: ${query}`);
+              const imgRes = await fetch(`https://api.pexels.com/v1/search?query=${encodeURIComponent(query)}&per_page=1&orientation=${orientationParam}`, {
                 headers: { Authorization: pexelsKey }
               });
               const imgData = await imgRes.json();
@@ -234,12 +260,17 @@ const App = () => {
 
         // Fallback to Gemini Image Generation
         if (!assetFound) {
-            log(`[Gemini] Generating AI image for scene ${i + 1}...`);
+            // log(`[Gemini] Generating AI image for scene ${i + 1}...`);
             try {
                 const imgGenResp = await ai.models.generateContent({
                     model: 'gemini-2.5-flash-image',
                     contents: {
-                        parts: [{ text: `Cinematic, photorealistic, high quality image: ${shot.action}. No text.` }]
+                        parts: [{ text: `Cinematic, photorealistic, high quality image, ${aspectRatio} aspect ratio: ${shot.action}. No text.` }]
+                    },
+                    config: {
+                        imageConfig: {
+                            aspectRatio: aspectRatio === 'landscape' ? "16:9" : "9:16"
+                        }
                     }
                 });
                 
@@ -271,16 +302,19 @@ const App = () => {
 
         // Ultimate fallback (Placeholder)
         if (!assetFound) {
+            const dims = aspectRatio === 'landscape' ? '1920x1080' : '1080x1920';
             asset = {
                 sentence_index: i,
                 visual_type: 'image',
                 source: 'ai_generated',
-                file_url: 'https://placehold.co/1920x1080/1a1a1a/FFF?text=Scene+' + (i+1),
+                file_url: `https://placehold.co/${dims}/1a1a1a/FFF?text=Scene+${i+1}`,
                 description: 'Placeholder'
             };
         }
         
         if (asset) assets.push(asset);
+        // Throttle slightly to avoid rate limits if loop is tight
+        if (i % 5 === 0) await new Promise(r => setTimeout(r, 100));
       }
       
       setVideoState(prev => ({ ...prev, assets }));
@@ -308,8 +342,6 @@ const App = () => {
       const audioArray = new Uint8Array(audioBytes.length);
       for(let i=0; i<audioBytes.length; i++) audioArray[i] = audioBytes.charCodeAt(i);
       
-      // CRITICAL FIX: Wrap raw PCM in a WAV container so the <audio> element can play it.
-      // Gemini Flash TTS default: 24kHz, 1 Channel, 16-bit PCM.
       const wavBuffer = writeWavHeader(audioArray, 24000, 1, 16);
       const audioBlob = new Blob([wavBuffer], { type: 'audio/wav' });
       const audioUrl = URL.createObjectURL(audioBlob);
@@ -321,11 +353,22 @@ const App = () => {
       const timings: Timing[] = [];
       let currentTime = 0;
       
-      // Heuristic: duration = word_count / 2.6
+      // Simple heuristic alignment. 
+      // A better way would be using the timestamp data from TTS if available, but for now simple allocation:
+      // Total Audio Duration / Total Words * Sentence Words
+      
+      // We need audio duration first.
+      const tempAudio = new Audio(audioUrl);
+      await new Promise(r => { tempAudio.onloadedmetadata = r; tempAudio.onerror = r; });
+      const totalAudioDuration = tempAudio.duration || (scriptData.script.split(' ').length / 2.5);
+
+      const totalWords = scriptData.script.split(' ').length;
+      
       for (let i = 0; i < scriptData.sentences.length; i++) {
         const sentence = scriptData.sentences[i];
         const wordCount = sentence.split(' ').length;
-        const duration = Math.max(2.5, wordCount / 2.6); // Min 2.5s per slide
+        // Distribute time proportionally based on word count
+        const duration = (wordCount / totalWords) * totalAudioDuration;
         
         timings.push({
             sentence_index: i,
@@ -392,7 +435,39 @@ const App = () => {
       )}
 
       {/* Main Input Area */}
-      <div className="w-full max-w-3xl mb-8">
+      <div className="w-full max-w-3xl mb-8 flex flex-col gap-4">
+        {/* Controls Row */}
+        <div className="flex flex-wrap gap-4 items-center justify-between">
+           <div className="flex items-center gap-2 bg-[#18181b] p-1 rounded-lg border border-gray-700">
+               <button 
+                  onClick={() => setAspectRatio('landscape')}
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-sm transition ${aspectRatio === 'landscape' ? 'bg-gray-700 text-white shadow' : 'text-gray-400 hover:text-white'}`}
+               >
+                   <Monitor className="w-4 h-4" /> Landscape
+               </button>
+               <button 
+                  onClick={() => setAspectRatio('portrait')}
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-sm transition ${aspectRatio === 'portrait' ? 'bg-gray-700 text-white shadow' : 'text-gray-400 hover:text-white'}`}
+               >
+                   <Smartphone className="w-4 h-4" /> Portrait
+               </button>
+           </div>
+           
+           <div className="flex items-center gap-2">
+               <span className="text-sm text-gray-400">Duration:</span>
+               <select 
+                  value={duration} 
+                  onChange={(e) => setDuration(Number(e.target.value))}
+                  className="bg-[#18181b] border border-gray-700 rounded-md px-3 py-1.5 text-sm outline-none focus:border-blue-500"
+               >
+                   <option value={1}>1 min (Short)</option>
+                   <option value={3}>3 min (Medium)</option>
+                   <option value={5}>5 min (Long)</option>
+                   <option value={10}>10 min (Epic)</option>
+               </select>
+           </div>
+        </div>
+
         <div className="relative">
             <textarea
                 value={prompt}
@@ -419,7 +494,7 @@ const App = () => {
         
         {/* Progress Log */}
         {(status !== 'IDLE' || errorMsg) && (
-             <div className="mt-4 p-4 bg-black/30 rounded-lg border border-gray-800 font-mono text-sm max-h-40 overflow-y-auto">
+             <div className="mt-2 p-4 bg-black/30 rounded-lg border border-gray-800 font-mono text-sm max-h-40 overflow-y-auto">
                 {progressLog.map((line, i) => (
                     <div key={i} className="text-gray-400 mb-1 last:text-blue-400">> {line}</div>
                 ))}
@@ -430,7 +505,7 @@ const App = () => {
 
       {/* Editor / Player View */}
       {status === 'READY' && videoState.script && (
-        <div className="w-full max-w-6xl animate-fade-in">
+        <div className={`w-full ${aspectRatio === 'landscape' ? 'max-w-6xl' : 'max-w-2xl'} animate-fade-in`}>
            <VideoPlayer state={videoState} />
         </div>
       )}
@@ -448,6 +523,7 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
     // Playback state
     const [isPlaying, setIsPlaying] = useState(false);
     const [isExporting, setIsExporting] = useState(false);
+    const [showCaptions, setShowCaptions] = useState(true);
     
     // Time tracking
     const [currentTime, setCurrentTime] = useState(0);
@@ -489,7 +565,6 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
                         vid.src = asset.file_url;
                         vid.preload = 'auto';
                         vid.muted = true;
-                        // For video, we resolve on loadeddata to ensure we have a frame
                         vid.onloadeddata = () => {
                             videoElements.current.set(asset.file_url, vid);
                             resolve();
@@ -520,9 +595,12 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
         const ctx = canvasRef.current.getContext('2d');
         if (!ctx) return;
 
+        const width = state.aspectRatio === 'landscape' ? 1920 : 1080;
+        const height = state.aspectRatio === 'landscape' ? 1080 : 1920;
+
         // Clear Canvas
         ctx.fillStyle = '#000';
-        ctx.fillRect(0, 0, 1920, 1080);
+        ctx.fillRect(0, 0, width, height);
 
         // Find current segment
         const currentSegment = state.timings.find(t => time >= t.start_time && time < t.end_time);
@@ -536,46 +614,41 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
                 if (asset.visual_type === 'image') {
                     const img = imageElements.current.get(asset.file_url);
                     if (img) {
-                        // Ken Burns: simple zoom 1.0 -> 1.15
+                        // Ken Burns
                         const scale = 1.0 + (segmentProgress * 0.15);
-                        const width = 1920 * scale;
-                        const height = 1080 * scale;
-                        const x = (1920 - width) / 2;
-                        const y = (1080 - height) / 2;
+                        const drawW = width * scale;
+                        const drawH = height * scale;
+                        const x = (width - drawW) / 2;
+                        const y = (height - drawH) / 2;
                         
                         try {
-                           ctx.drawImage(img, x, y, width, height);
-                        } catch(e) { /* ignore draw errors */ }
+                           ctx.drawImage(img, x, y, drawW, drawH);
+                        } catch(e) { /* ignore */ }
                     }
                 } else {
                     const vid = videoElements.current.get(asset.file_url);
                     if (vid) {
-                        // Attempt to sync video time to segment time (looping if needed)
-                        // If video duration is 10s, and we are 2s into segment...
                         const loopTime = (time - currentSegment.start_time) % (vid.duration || 1);
-                        
-                        // Only adjust time if significantly off to prevent stutter
                         if (Math.abs(vid.currentTime - loopTime) > 0.3) {
                              vid.currentTime = loopTime;
                         }
-                        
                         if (vid.paused && !vid.ended) vid.play().catch(()=>null);
                         
-                        // Center crop (cover)
+                        // Cover Fit
                         const vidRatio = (vid.videoWidth || 16) / (vid.videoHeight || 9);
-                        const canvasRatio = 1920 / 1080;
+                        const canvasRatio = width / height;
                         let drawW, drawH, startX, startY;
                         
                         if (vidRatio > canvasRatio) {
-                            drawH = 1080;
-                            drawW = 1080 * vidRatio;
+                            drawH = height;
+                            drawW = height * vidRatio;
                             startY = 0;
-                            startX = (1920 - drawW) / 2;
+                            startX = (width - drawW) / 2;
                         } else {
-                            drawW = 1920;
-                            drawH = 1920 / vidRatio;
+                            drawW = width;
+                            drawH = width / vidRatio;
                             startX = 0;
-                            startY = (1080 - drawH) / 2;
+                            startY = (height - drawH) / 2;
                         }
                         try {
                            ctx.drawImage(vid, startX, startY, drawW, drawH);
@@ -585,9 +658,14 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
             }
             
             // Render Captions
-            if (state.script) {
+            if (showCaptions && state.script) {
                 const sentence = state.script.sentences[currentSegment.sentence_index];
-                ctx.font = 'bold 48px Inter, sans-serif';
+                
+                // Config text based on resolution
+                const fontSize = state.aspectRatio === 'landscape' ? 48 : 64;
+                const bottomMargin = state.aspectRatio === 'landscape' ? 130 : 300;
+                
+                ctx.font = `bold ${fontSize}px Inter, sans-serif`;
                 ctx.fillStyle = 'white';
                 ctx.textAlign = 'center';
                 ctx.shadowColor = 'rgba(0,0,0,0.8)';
@@ -596,34 +674,32 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
                 ctx.shadowOffsetY = 2;
                 
                 const words = sentence.split(' ');
-                const y = 950;
+                const y = height - bottomMargin;
                 
-                if (ctx.measureText(sentence).width > 1800) {
+                // Wrap text logic
+                const maxWidth = width * 0.9;
+                if (ctx.measureText(sentence).width > maxWidth) {
                      const mid = Math.floor(words.length/2);
                      const l1 = words.slice(0,mid).join(' ');
                      const l2 = words.slice(mid).join(' ');
-                     ctx.fillText(l1, 1920/2, y - 60);
-                     ctx.fillText(l2, 1920/2, y);
+                     ctx.fillText(l1, width/2, y - (fontSize * 1.2));
+                     ctx.fillText(l2, width/2, y);
                 } else {
-                    ctx.fillText(sentence, 1920/2, y);
+                    ctx.fillText(sentence, width/2, y);
                 }
             }
         }
-    }, [state]);
+    }, [state, showCaptions]);
 
     // Animation Loop
     const animate = useCallback(() => {
         let t = 0;
         
         if (isExporting) {
-            // High precision timer for export
             t = (performance.now() - exportStartTimeRef.current) / 1000;
         } else if (audioRef.current && !audioRef.current.paused) {
-            // UI playback relies on audio element
             t = audioRef.current.currentTime;
         } else {
-            // If audio is paused/stuck but we are "playing", stop.
-            // Or if simply scrubbing, t is current time.
             return; 
         }
 
@@ -633,7 +709,6 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
         if (t < duration) {
             requestRef.current = requestAnimationFrame(animate);
         } else {
-            // End of playback
             setIsPlaying(false);
             if (isExporting) {
                 stopRecording();
@@ -654,7 +729,7 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
 
     const togglePlay = () => {
         if (!assetsLoaded) return;
-        if (isExporting) return; // Disable toggling during export
+        if (isExporting) return;
 
         if (isPlaying) {
             audioRef.current?.pause();
@@ -692,30 +767,23 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
         if (!canvasRef.current || !state.audioUrl) return;
         
         setIsExporting(true);
-        setIsPlaying(false); // Stop UI playback
+        setIsPlaying(false); 
         audioRef.current?.pause();
         
-        // 1. Prepare Audio Context & Buffer for Export (Independent of UI Audio)
         const ctx = new AudioContext();
         exportAudioCtxRef.current = ctx;
         
         try {
-            // Fetch and decode audio again to ensure clean buffer
             const response = await fetch(state.audioUrl);
             const arrayBuffer = await response.arrayBuffer();
             const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
             
-            // 2. Setup Nodes
             const source = ctx.createBufferSource();
             source.buffer = audioBuffer;
             
             const dest = ctx.createMediaStreamDestination();
             source.connect(dest);
             
-            // Optional: Connect to speakers so user can hear export progress
-            // source.connect(ctx.destination); 
-
-            // 3. Setup MediaRecorder
             const canvasStream = canvasRef.current.captureStream(30);
             const combinedStream = new MediaStream([
                 ...canvasStream.getVideoTracks(),
@@ -739,7 +807,6 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
                 a.download = `${state.script?.title.replace(/[^a-z0-9]/gi, '_').toLowerCase() || 'gemini_video'}.webm`;
                 a.click();
                 
-                // Cleanup
                 setIsExporting(false);
                 chunksRef.current = [];
                 if (exportAudioCtxRef.current) {
@@ -750,12 +817,9 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
 
             mediaRecorderRef.current = recorder;
             
-            // 4. Start Everything Synced
             exportStartTimeRef.current = performance.now();
             recorder.start();
-            source.start(0); // Start audio immediately at 0
-            
-            // The useEffect hook will pick up `isExporting` = true and start the animate loop
+            source.start(0);
             
         } catch (e) {
             console.error("Export failed", e);
@@ -770,22 +834,26 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
         }
     };
     
-    // Draw initial frame
+    // Draw initial frame and handle manual toggles (like captions) while paused
     useEffect(() => {
         if (assetsLoaded && !isPlaying && !isExporting) {
             drawFrame(currentTime);
         }
-    }, [assetsLoaded, drawFrame, currentTime, isPlaying, isExporting]);
+    }, [assetsLoaded, drawFrame, currentTime, isPlaying, isExporting, showCaptions]);
 
+
+    const canvasWidth = state.aspectRatio === 'landscape' ? 1920 : 1080;
+    const canvasHeight = state.aspectRatio === 'landscape' ? 1080 : 1920;
+    const containerAspect = state.aspectRatio === 'landscape' ? 'aspect-video' : 'aspect-[9/16] max-w-[400px] mx-auto';
 
     return (
         <div className="flex flex-col gap-6">
-            <div className="bg-black border border-gray-800 rounded-xl overflow-hidden shadow-2xl relative aspect-video group">
+            <div className={`bg-black border border-gray-800 rounded-xl overflow-hidden shadow-2xl relative ${containerAspect} group transition-all duration-500`}>
                 {/* Canvas */}
                 <canvas 
                     ref={canvasRef} 
-                    width={1920} 
-                    height={1080} 
+                    width={canvasWidth} 
+                    height={canvasHeight} 
                     className="w-full h-full object-contain bg-black"
                 />
                 
@@ -835,6 +903,13 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
                             </span>
                         </div>
                         <div className="flex gap-2">
+                             <button 
+                                onClick={() => setShowCaptions(!showCaptions)} 
+                                className={`p-2 rounded-lg transition ${showCaptions ? 'bg-white/20 text-white' : 'hover:bg-white/10 text-gray-400'}`}
+                                title="Toggle Captions"
+                             >
+                                <Captions className="w-5 h-5" />
+                             </button>
                              <button onClick={handleReplay} disabled={isExporting} className="p-2 hover:bg-white/10 rounded-lg text-white disabled:opacity-50">
                                 <RefreshCw className="w-5 h-5" />
                              </button>
@@ -856,14 +931,14 @@ const VideoPlayer = ({ state }: { state: VideoState }) => {
             </div>
 
             {/* Timeline View */}
-            <div className="bg-[#18181b] rounded-xl p-6 border border-gray-800">
+            <div className="bg-[#18181b] rounded-xl p-6 border border-gray-800 w-full">
                 <h3 className="text-lg font-semibold mb-4 flex items-center gap-2"><CheckCircle2 className="w-5 h-5 text-green-400"/> Generated Plan</h3>
                 <div className="space-y-4 max-h-96 overflow-y-auto pr-2">
                     {state.script?.sentences.map((sent, i) => {
                         const asset = state.assets?.find(a => a.sentence_index === i);
                         return (
                             <div key={i} className={`p-4 rounded-lg border flex gap-4 ${currentTime >= (state.timings?.[i]?.start_time || 0) && currentTime < (state.timings?.[i]?.end_time || 0) ? 'bg-blue-900/20 border-blue-500/50' : 'bg-black/20 border-gray-800'}`}>
-                                <div className="w-24 h-16 bg-gray-900 rounded overflow-hidden flex-shrink-0 relative">
+                                <div className={`w-24 bg-gray-900 rounded overflow-hidden flex-shrink-0 relative ${state.aspectRatio === 'landscape' ? 'aspect-video' : 'aspect-[9/16] w-12'}`}>
                                     {asset?.visual_type === 'image' ? (
                                         <img src={asset.file_url} className="w-full h-full object-cover" />
                                     ) : (
